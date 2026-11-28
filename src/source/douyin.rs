@@ -421,6 +421,7 @@ fn run_douyin_helper(
 /// 作者身份与可发布图文；没有图文作品时也保留作者身份用于订阅。
 pub struct UserFeed {
     pub profile_url: String,
+    /// 按发布时间从新到旧。
     pub items: Vec<MediaItem>,
 }
 
@@ -444,9 +445,14 @@ pub async fn fetch_user_feed(runtime: &DouyinCfg, target: &str, origin: &str) ->
     .context("抖音作者桥接任务 join 失败")??;
 
     let raw_count = response.items.len();
+    let mut raws = response.items;
+    // 置顶作品排在最前却未必最新;按发布时间从新到旧,手动主页才能取到最新的 N 个。
+    raws.sort_by_key(|raw| {
+        std::cmp::Reverse(raw.get("create_time").and_then(Value::as_i64).unwrap_or(0))
+    });
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for raw in response.items {
+    for raw in raws {
         if let Some(item) = parse_user_aweme(&raw, origin) {
             if seen.insert(item.source_id.clone()) {
                 out.push(item);

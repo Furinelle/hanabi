@@ -140,15 +140,17 @@ pub struct GalleryDl {
 impl GalleryDl {
     /// `-j` 拉元数据(不下载),返回顶层 JSON。`range` 为空时用全局 `probe_range`。
     pub fn probe(&self, target: &str, range: Option<&str>) -> Result<Value> {
+        self.probe_by("--range", range.unwrap_or(&self.probe_range), target)
+    }
+
+    /// 只取最新的前 `posts` 个作品;按作品计数,多图作品只占一个名额。
+    pub fn probe_posts(&self, target: &str, posts: usize) -> Result<Value> {
+        self.probe_by("--post-range", &format!("1-{posts}"), target)
+    }
+
+    fn probe_by(&self, flag: &str, range: &str, target: &str) -> Result<Value> {
         let out = Command::new("gallery-dl")
-            .args([
-                "--config",
-                &self.config_path,
-                "-j",
-                "--range",
-                range.unwrap_or(&self.probe_range),
-                target,
-            ])
+            .args(["--config", &self.config_path, "-j", flag, range, target])
             .output()
             .context("启动 gallery-dl 失败,确认已安装并在 PATH")?;
         if !out.status.success() {

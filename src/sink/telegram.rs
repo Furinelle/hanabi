@@ -45,6 +45,12 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// 作者主页链接的两档作品数:最新 20 个 / 全部(最多 100 个)。
+pub const PROFILE_FEW: usize = 20;
+pub const PROFILE_ALL: usize = 100;
+/// 等待选择的时长;超时按 PROFILE_FEW 抓取。
+const PROFILE_CHOICE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// 手动链接任务:URL + 用户链接消息 id + "抓取中"提示消息 id。
 /// 发布成功后删这两条,保持审批私聊干净。
 pub struct LinkJob {
@@ -177,6 +183,9 @@ pub struct ReviewState {
     counter: AtomicU64,
     // 频道帖首条 msg_id → 待投递评论区的原图任务。
     pending_comments: Mutex<std::collections::HashMap<i32, CommentJob>>,
+    // "抓取中"提示 msg_id → 等待作者主页作品数选择的链接任务。
+    profile_limits:
+        std::sync::Mutex<std::collections::HashMap<i32, tokio::sync::oneshot::Sender<usize>>>,
     /// 可选图库入库客户端(Vitrine)。None 时不显示「发送并入库」。
     gallery: Option<GalleryClient>,
     /// 图库失败补偿队列。与 gallery 同时启用，副本独立于 pending/评论目录。
@@ -360,6 +369,7 @@ impl TelegramSink {
                 review_gate: Arc::new(Mutex::new(())),
                 counter: AtomicU64::new((max_token as u64 + 1).max(now_secs() as u64 * 1_000_000)),
                 pending_comments: Mutex::new(std::collections::HashMap::new()),
+                profile_limits: std::sync::Mutex::new(std::collections::HashMap::new()),
                 gallery,
                 gallery_outbox,
                 author_removal: None,
@@ -924,6 +934,56 @@ impl TelegramSink {
                 .delete_message(self.state.review_chat.clone(), MessageId(*id))
                 .await;
         }
+    }
+
+    /// 把"抓取中"提示换成作品数选项并等待点击;超时或提示发不出时按 PROFILE_FEW。
+    pub async fn ask_profile_limit(&self, notice_msg_id: i32) -> usize {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.state
+            .profile_limits
+            .lock()
+            .unwrap()
+            .insert(notice_msg_id, tx);
+        let choice = |label: &str, limit: usize| {
+            InlineKeyboardButton::callback(label, format!("lim:{notice_msg_id}:{limit}"))
+        };
+        let asked = self
+            .state
+            .bot
+            .edit_message_text(
+                self.state.review_chat.clone(),
+                MessageId(notice_msg_id),
+                "👤 作者主页:抓取最新的多少个作品?",
+            )
+            .reply_markup(InlineKeyboardMarkup::new(vec![vec![
+                choice(&format!("最新 {PROFILE_FEW} 个"), PROFILE_FEW),
+                choice(&format!("全部(最多 {PROFILE_ALL} 个)"), PROFILE_ALL),
+            ]]))
+            .await;
+        let limit = match asked {
+            Ok(_) => tokio::time::timeout(PROFILE_CHOICE_WAIT, rx).await.ok(),
+            Err(e) => {
+                tracing::warn!(error = %e, "作者主页作品数选项发送失败");
+                None
+            }
+        };
+        let (limit, note) = match limit {
+            Some(Ok(limit)) => (limit, ""),
+            _ => {
+                self.state
+                    .profile_limits
+                    .lock()
+                    .unwrap()
+                    .remove(&notice_msg_id);
+                (PROFILE_FEW, "(未选择,按默认)")
+            }
+        };
+        self.edit_review_text(
+            notice_msg_id,
+            &format!("🔗 抓取最新 {limit} 个作品中…{note}"),
+        )
+        .await;
+        limit
     }
 
     /// 编辑审批私聊里某条消息文本(把"抓取中"改成结果提示)。
@@ -2972,7 +3032,7 @@ async fn handle_command(
                 ""
             };
             format!(
-                "命令列表:\n/run — 立即抓取一轮\n/approve — 批准并发布全部剩余待审(仅频道,不入库){archive_help}\n/undo — 撤销最近一次审批动作并恢复审批卡片\n/douyin — 查看和删除抖音作者监控\n/blocked — 查看和解除已排除的作者\n/status — 待审数+运行状态\n/ping — 存活测试\n/help — 本帮助\n\n💡 审批按钮:✅ 发送到频道 / 📦 发送并入库 / ❌ 丢弃 / 🚫 排除作者(丢弃该作者全部待审，之后定时抓取不再送审)\n💡 误点发送、入库或丢弃后立即发 /undo 可撤回上一步并恢复审批卡片\n💡 先逐条点 ❌ 丢弃不想推送的图片，再发 /approve 或 /approve_archive 一键处理其余图片\n💡 直接发 Pixiv/X 作品链接 → 自动抓取并发布到频道(配置图库后同步入库)\n💡 发抖音作者名片 → 自动订阅，立即抓取送审，之后随 Pixiv/X 定时抓取"
+                "命令列表:\n/run — 立即抓取一轮\n/approve — 批准并发布全部剩余待审(仅频道,不入库){archive_help}\n/undo — 撤销最近一次审批动作并恢复审批卡片\n/douyin — 查看和删除抖音作者监控\n/blocked — 查看和解除已排除的作者\n/status — 待审数+运行状态\n/ping — 存活测试\n/help — 本帮助\n\n💡 审批按钮:✅ 发送到频道 / 📦 发送并入库 / ❌ 丢弃 / 🚫 排除作者(丢弃该作者全部待审，之后定时抓取不再送审)\n💡 误点发送、入库或丢弃后立即发 /undo 可撤回上一步并恢复审批卡片\n💡 先逐条点 ❌ 丢弃不想推送的图片，再发 /approve 或 /approve_archive 一键处理其余图片\n💡 直接发 Pixiv/X 作品链接 → 自动抓取并发布到频道(配置图库后同步入库)\n💡 发 Pixiv/X/抖音作者主页 → 先选抓取最新 20 个还是全部(最多 100 个)，再逐个送审\n💡 抖音作者名片还会自动订阅，之后随 Pixiv/X 定时抓取"
             )
         }
         _ => return Ok(()),
@@ -3061,6 +3121,22 @@ async fn handle_callback(state: &Arc<ReviewState>, q: CallbackQuery) -> Result<(
         return Ok(());
     }
     let data = q.data.clone().unwrap_or_default();
+    if let Some(rest) = data.strip_prefix("lim:") {
+        let waiting = rest
+            .split_once(':')
+            .and_then(|(notice, limit)| Some((notice.parse::<i32>().ok()?, limit.parse().ok()?)))
+            .filter(|(_, limit)| matches!(*limit, PROFILE_FEW | PROFILE_ALL))
+            .and_then(|(notice, limit)| {
+                Some((state.profile_limits.lock().unwrap().remove(&notice)?, limit))
+            });
+        let answer = if waiting.is_some_and(|(tx, limit)| tx.send(limit).is_ok()) {
+            "开始抓取"
+        } else {
+            "该选项已失效,请重发链接"
+        };
+        let _ = state.bot.answer_callback_query(q.id).text(answer).await;
+        return Ok(());
+    }
     let card = q.message.as_ref().map(|message| message.id());
     if data.starts_with("image:") || data.starts_with("similar:") {
         state

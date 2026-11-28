@@ -456,6 +456,17 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// 手动主页选定作品数后,窗口外的作品不再由定时抓取送审;手动链接仍可发布。
+    pub fn drop_from_schedule(&self, item: &MediaItem) -> Result<()> {
+        let (kind, id) = item.dedup_key();
+        self.conn.execute(
+            "INSERT INTO quota_deferred (source_kind, source_id, dropped) VALUES (?1, ?2, 1)
+             ON CONFLICT (source_kind, source_id) DO UPDATE SET dropped = 1",
+            params![kind, id],
+        )?;
+        Ok(())
+    }
+
     /// 第一次超出配额只记暂缓;已暂缓过的再次超出则彻底舍弃。
     pub fn defer_over_quota(&self, item: &MediaItem) -> Result<()> {
         let (kind, id) = item.dedup_key();

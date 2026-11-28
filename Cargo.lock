@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "hanabi"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-trait",

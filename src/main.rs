@@ -406,16 +406,24 @@ async fn handle_link(
     // Task1 已加 busy_timeout, 多连接并发安全。
     let store = Store::open("hanabi.db").context("handle_link 打开 Store 失败")?;
     let is_pixiv = job.url.contains("pixiv");
-    // 裸画师主页规整为作品子页(pixiv→/artworks, X→/media):否则 gallery-dl 只回
-    // type-6 Queue,probe 解析出 0 张图。
-    let probe_url = if is_pixiv {
-        hanabi::source::pixiv::normalize_profile_url(&job.url)
+    // 画师主页规整为作品子页(pixiv→/artworks, X→/media),并先问抓最新的多少个作品;
+    // 其它链接沿用全局 probe_range。
+    let profile = if is_pixiv {
+        hanabi::source::pixiv::profile_works_url(&job.url)
     } else {
-        hanabi::source::x::normalize_profile_url(&job.url)
+        hanabi::source::x::profile_works_url(&job.url)
+    };
+    let limit = match profile {
+        Some(_) => Some(sink.ask_profile_limit(job.notice_msg_id).await),
+        None => None,
     };
     let g = gdl.clone();
-    let u = probe_url;
-    let val = tokio::task::spawn_blocking(move || g.probe(&u, None)).await??;
+    let u = profile.unwrap_or_else(|| job.url.clone());
+    let val = tokio::task::spawn_blocking(move || match limit {
+        Some(limit) => g.probe_posts(&u, limit),
+        None => g.probe(&u, None),
+    })
+    .await??;
     let items = if is_pixiv {
         hanabi::gallerydl::parse_pixiv(&val, "manual")
     } else {
@@ -568,14 +576,30 @@ fn subscription_status(added: bool) -> &'static str {
     }
 }
 
+/// 抖音作者接口每页 20 条;页数不少于定时抓取,窗口外的作品才能都从定时抓取里排除。
+fn douyin_feed_runtime(
+    runtime: &hanabi::config::DouyinCfg,
+    limit: usize,
+) -> hanabi::config::DouyinCfg {
+    let mut runtime = runtime.clone();
+    runtime.max_pages = runtime.max_pages.max(limit.div_ceil(20) as u32);
+    runtime
+}
+
+/// `items` 按发布时间从新到旧,只送审前 `limit` 个。
 async fn handle_douyin_user(
     job: hanabi::sink::telegram::LinkJob,
-    items: Vec<MediaItem>,
+    mut items: Vec<MediaItem>,
+    limit: usize,
     added: bool,
     store: Store,
     client: &reqwest::Client,
     sink: &TelegramSink,
 ) -> Result<()> {
+    // 订阅后定时抓取每轮扫最近几页;选定数量之外的作品不再由它送审。
+    for item in items.split_off(limit.min(items.len())) {
+        store.drop_from_schedule(&item)?;
+    }
     let mut delivered = 0usize;
     let mut failed = 0usize;
     for item in &items {
@@ -685,11 +709,17 @@ async fn handle_douyin(
     // 明确落到作者主页时直接走作者桥；既避免 note 页三次无效解析，也避免 Python
     // 再解析一遍短链时遇到偶发超时。
     if let Some(profile_url) = profile_url {
-        match douyin::fetch_user_feed(runtime, &profile_url, "manual").await {
+        let limit = sink.ask_profile_limit(job.notice_msg_id).await;
+        let feed_runtime = douyin_feed_runtime(runtime, limit);
+        match douyin::fetch_user_feed(&feed_runtime, &profile_url, "manual").await {
             Ok(feed) if !feed.items.is_empty() => {
                 let items = feed.items;
-                tracing::info!(items = items.len(), "手动抖音作者主页解析成功,进入批量审批");
-                return handle_douyin_user(job, items, added, store, &client, sink).await;
+                tracing::info!(
+                    items = items.len(),
+                    limit,
+                    "手动抖音作者主页解析成功,进入批量审批"
+                );
+                return handle_douyin_user(job, items, limit, added, store, &client, sink).await;
             }
             Ok(_) => {
                 sink.delete_review_messages(&[job.user_msg_id]).await;
@@ -859,9 +889,25 @@ async fn handle_douyin(
             match douyin::fetch_user_feed(runtime, &job.url, "manual").await {
                 Ok(feed) if !feed.items.is_empty() => {
                     let added = store.subscribe_douyin(&feed.profile_url, &job.url)?;
-                    let items = feed.items;
-                    tracing::info!(items = items.len(), "手动抖音作者主页解析成功,进入批量审批");
-                    handle_douyin_user(job, items, added, store, &client, sink).await?;
+                    let limit = sink.ask_profile_limit(job.notice_msg_id).await;
+                    // 这次按定时页数抓的;选了更多时用作者主页补抓一次,失败就用已有的。
+                    let feed_runtime = douyin_feed_runtime(runtime, limit);
+                    let items = if feed_runtime.max_pages > runtime.max_pages {
+                        match douyin::fetch_user_feed(&feed_runtime, &feed.profile_url, "manual")
+                            .await
+                        {
+                            Ok(more) if !more.items.is_empty() => more.items,
+                            _ => feed.items,
+                        }
+                    } else {
+                        feed.items
+                    };
+                    tracing::info!(
+                        items = items.len(),
+                        limit,
+                        "手动抖音作者主页解析成功,进入批量审批"
+                    );
+                    handle_douyin_user(job, items, limit, added, store, &client, sink).await?;
                 }
                 Ok(feed) => {
                     let added = store.subscribe_douyin(&feed.profile_url, &job.url)?;

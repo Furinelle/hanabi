@@ -264,6 +264,28 @@ async fn over_quota_items_deferred_once_then_dropped() {
     assert!(store.is_quota_dropped(&item("c", 0)).unwrap());
 }
 
+/// 手动主页选定作品数后,窗口外的作品不再由定时抓取送审。
+#[tokio::test]
+async fn works_dropped_from_schedule_are_not_delivered() {
+    let store = Store::open_in_memory().unwrap();
+    let sink = MockSink::default();
+    store.drop_from_schedule(&item("old", 0)).unwrap();
+    let sources: Vec<Box<dyn Source>> = vec![Box::new(MockSource {
+        items: vec![item("new", 0), item("old", 0)],
+        cfg: SourceFilterCfg::default(),
+    })];
+    run_once(
+        &store,
+        &sources,
+        &FilterChain::standard(),
+        &sink,
+        |_| async { vec![] },
+    )
+    .await
+    .unwrap();
+    assert_eq!(*sink.delivered.lock().unwrap(), vec!["new"]);
+}
+
 /// 首次 fetch 失败,之后成功;记录每次 fetch 的源名以检查顺序。
 struct FlakySource {
     name: &'static str,

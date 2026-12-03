@@ -1,6 +1,6 @@
 {
   "message_id": 5,
-  "chat": { "id": -1001111111111, "title": "Furina Discuss", "type": "supergroup" },
+  "chat": { "id": -1001111111111, "title": "Example Discuss", "type": "supergroup" },
   "date": 1700000001,
   "is_automatic_forward": true,
   "forward_origin": {
@@ -8,9 +8,9 @@
     "date": 1700000000,
     "chat": {
       "id": -1002222222222,
-      "title": "FurinaDeCanvas",
+      "title": "example_channel",
       "type": "channel",
-      "username": "FurinaDeCanvas"
+      "username": "example_channel"
     },
     "message_id": 789
   },

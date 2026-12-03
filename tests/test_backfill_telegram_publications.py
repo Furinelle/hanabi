@@ -65,7 +65,7 @@ class BackfillTelegramPublicationsTest(unittest.TestCase):
                         "ID": 41,
                         "GroupedID": 9001,
                         "Message": "source",
-                        "PeerID": {"ChannelID": 3664074984},
+                        "PeerID": {"ChannelID": 9876543210},
                         "Entities": [
                             {
                                 "Offset": 0,
@@ -82,13 +82,13 @@ class BackfillTelegramPublicationsTest(unittest.TestCase):
                         "ID": 42,
                         "GroupedID": 9001,
                         "Message": "",
-                        "PeerID": {"ChannelID": 3664074984},
+                        "PeerID": {"ChannelID": 9876543210},
                         "Entities": None,
                     },
                 },
             ]
         )
-        self.assertEqual(messages[0]["chat_id"], -1003664074984)
+        self.assertEqual(messages[0]["chat_id"], -1009876543210)
         result = build_manifest(messages, {"pixiv:147342918"})
         self.assertEqual(result["matched"][0]["message_ids"], [41, 42])
 

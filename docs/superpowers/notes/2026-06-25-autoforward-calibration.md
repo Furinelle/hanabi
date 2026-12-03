@@ -21,7 +21,7 @@
 "forward_origin": {
   "type": "channel",
   "date": 1700000000,
-  "chat": { "id": -100…, "title": "…", "type": "channel", "username": "FurinaDeCanvas" },
+  "chat": { "id": -100…, "title": "…", "type": "channel", "username": "example_channel" },
   "message_id": 789
 }
 ```

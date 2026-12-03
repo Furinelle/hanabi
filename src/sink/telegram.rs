@@ -4729,7 +4729,7 @@ mod tests {
             "{\"source\":\"x\"}".into(),
         );
         let publication = GalleryPublication {
-            chat_id: -1003664074984,
+            chat_id: -1009876543210,
             message_ids: vec![7118, 7119],
             publish_state: GalleryPublishState::Full,
         };
@@ -4738,7 +4738,7 @@ mod tests {
             panic!("publish with publication should be undoable")
         };
         let stored = decode_undo_publication(&claimed.publication).expect("publication json");
-        assert_eq!(stored.chat_id, -1003664074984);
+        assert_eq!(stored.chat_id, -1009876543210);
         assert_eq!(stored.message_ids, vec![7118, 7119]);
     }
 
@@ -4754,7 +4754,7 @@ mod tests {
         let raw = include_str!("../../tests/fixtures/auto_forward_channel.json");
         let msg: teloxide::types::Message = serde_json::from_str(raw).unwrap();
         // 源频道用户名匹配 → 返回被转发的频道帖 msg_id(789)。
-        let chan = to_recipient("@FurinaDeCanvas".into());
+        let chan = to_recipient("@example_channel".into());
         assert_eq!(match_auto_forward(&msg, &chan), Some(789));
         // 用数字 id 匹配同一频道。
         let chan_id = to_recipient("-1002222222222".into());

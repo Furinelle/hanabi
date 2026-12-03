@@ -13,7 +13,9 @@
 //! (cut a column or two apart, or too soft) give way to a page that is the whole picture they
 //! all lie in, unless they hold more detail than it. A dark line drawn along the cut may hide
 //! a column or two, so past one the shading need only continue, and the next strip covers the
-//! line. Every other page stays, and anything unexpected leaves the pages as they were.
+//! line. A post of three or more strips cut a few columns apart joins in the order posted when
+//! each strip's edge meets the next one's far better than any other page's. Every other page
+//! stays, and anything unexpected leaves the pages as they were.
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -60,6 +62,11 @@ const PART_SPAN: f64 = 0.9;
 /// A strip more than this much larger across the cut than the whole picture holds detail
 /// the picture lacks, so it is no lesser copy.
 const PART_SCALE: f64 = 1.05;
+/// Across a cut no seam shows, posted strips must meet this many times better than either edge
+/// meets any other page (true cuts about twice), and by at least `MAX_JUMP` grey levels, so
+/// pages with plain margins, which meet any page alike, never qualify.
+const POSTED_RATIO: f64 = 1.5;
+
 /// Telegram rejects photos more elongated than this.
 const MAX_PHOTO_RATIO: u32 = 20;
 
@@ -212,7 +219,21 @@ fn plan(pages: &[Page], webp: bool) -> Result<Option<Vec<Out>>> {
 
     let mut groups: Vec<Group> = Vec::new();
     let mut used = HashSet::new();
+    if let Some((axis, overlaps)) = posted_strips(&images) {
+        used.extend(0..images.len());
+        groups.push(Group {
+            axis,
+            chain: (0..images.len()).collect(),
+            overlaps,
+            full: None,
+            keep_full: false,
+            joined: None,
+        });
+    }
     for axis in [Axis::X, Axis::Y] {
+        if !groups.is_empty() {
+            break;
+        }
         let grays: Vec<Gray> = images.iter().map(|image| Gray::of(image, axis)).collect();
         for (chain, overlaps) in chains(&grays) {
             if chain.iter().any(|i| used.contains(i)) {
@@ -631,6 +652,41 @@ fn divider_seam(a: &Gray, b: &Gray) -> Option<(f64, usize)> {
     .flatten()
     .fold(0.0, f64::max);
     (across >= DIVIDER_SEAM.max(layout + LAYOUT_MARGIN)).then_some((across, 1))
+}
+
+/// The whole post as strips in the order posted, with the columns each next one repeats. Strips
+/// cut a few columns apart show no seam, but each edge still meets the next strip's far better
+/// than any other page's.
+fn posted_strips(images: &[DynamicImage]) -> Option<(Axis, Vec<usize>)> {
+    let n = images.len();
+    if n < 3 {
+        return None;
+    }
+    [Axis::X, Axis::Y].into_iter().find_map(|axis| {
+        let grays: Vec<Gray> = images.iter().map(|image| Gray::of(image, axis)).collect();
+        let (lo, hi) = grays
+            .iter()
+            .fold((usize::MAX, 0), |(lo, hi), g| (lo.min(g.h), hi.max(g.h)));
+        if hi - lo > SIDE_SLACK as usize {
+            return None;
+        }
+        let meet = |i: usize, j: usize| column_diff(&grays[i], grays[i].w - 1, &grays[j], 0, 1);
+        let overlaps = (0..n - 1)
+            .map(|i| {
+                let (a, b) = (&grays[i], &grays[i + 1]);
+                if let Some((_, k)) = seam(a, b).or_else(|| divider_seam(a, b)) {
+                    return Some(k);
+                }
+                let cut = meet(i, i + 1);
+                (0..n)
+                    .filter(|&j| j != i && j != i + 1)
+                    .flat_map(|j| [meet(i, j), meet(j, i + 1)])
+                    .all(|other| other >= (POSTED_RATIO * cut).max(cut + MAX_JUMP))
+                    .then_some(0)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((axis, overlaps))
+    })
 }
 
 /// Ordered chains of pages that continue each other, with the columns each next one repeats.

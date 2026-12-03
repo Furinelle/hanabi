@@ -301,6 +301,50 @@ fn strips_cut_along_a_dark_line_join_with_the_line_covered() {
 }
 
 #[test]
+fn posted_strips_cut_columns_apart_join_in_order() {
+    // Columns are lost at every cut of a soft picture, so no seam shows; each edge still meets
+    // the next strip's.
+    let whole = image::imageops::blur(&picture(1, 1440, 960), 4.0);
+    let strips = [
+        crop(&whole, 0, 0, 340, 960),
+        crop(&whole, 348, 0, 350, 960),
+        crop(&whole, 706, 0, 350, 960),
+        crop(&whole, 1064, 0, 364, 960),
+    ];
+    let out = stitch_pages(pages(&strips, ImageFormat::Png));
+    assert_eq!(names(&out), ["p00.webp"]);
+    let mut expected = RgbImage::new(340 + 350 + 350 + 364, 960);
+    for (strip, x) in strips.iter().zip([0, 340, 690, 1040]) {
+        image::imageops::replace(&mut expected, strip, x, 0);
+    }
+    assert_eq!(decode(&out[0]), expected);
+    // Out of order, or only two of them, they stay apart.
+    for images in [
+        vec![strips[1].clone(), strips[0].clone(), strips[2].clone()],
+        vec![strips[0].clone(), strips[1].clone()],
+    ] {
+        let input = pages(&images, ImageFormat::Png);
+        let before = names(&input).join(",");
+        assert_eq!(names(&stitch_pages(input)).join(","), before);
+    }
+    // Pages with plain margins meet any page alike.
+    let margined: Vec<RgbImage> = [2, 3, 4]
+        .map(|seed| {
+            let mut page = image::imageops::blur(&picture(seed, 720, 960), 4.0);
+            for (x, _, p) in page.enumerate_pixels_mut() {
+                if !(60..660).contains(&x) {
+                    *p = image::Rgb([255; 3]);
+                }
+            }
+            page
+        })
+        .into();
+    let input = pages(&margined, ImageFormat::Png);
+    let before = names(&input).join(",");
+    assert_eq!(names(&stitch_pages(input)).join(","), before);
+}
+
+#[test]
 fn pages_sharing_a_layout_are_not_one_picture() {
     // Different pictures in one letterbox frame line up at every edge.
     let framed: Vec<RgbImage> = [5, 6]

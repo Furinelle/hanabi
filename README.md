@@ -6,9 +6,66 @@
   <sub>Illustration: <a href="https://www.pixiv.net/artworks/141191404">pixiv #141191404</a></sub>
 </p>
 
-二次元图片 Telegram 推送 bot，带**人工审批制**。从 Pixiv（关注画师新作 / 排行榜）、X（List）和抖音作者主页抓取插画，先发到你的私聊等审批，你点按钮决定是否发布到频道。
+带**人工审批**的二次元插画 Telegram 推送机器人。定时从 Pixiv（关注画师新作 / 排行榜）、X（List）和抖音作者主页抓取新作品，先发到私聊等审批，点按钮决定是否发布到频道，并可写入自托管图库 [Vitrine](https://github.com/Furinelle/vitrine)。
 
-当前版本：**v0.17.0**。升级变更见 [CHANGELOG](CHANGELOG.md)。
+当前版本 **v0.17.1**（[更新日志](CHANGELOG.md)）· Rust 单个二进制 + SQLite · Docker 部署，已在自己的服务器上长期运行。
+
+## 概览
+
+### 解决什么问题
+
+关注的画师分散在 Pixiv、X、抖音三个平台，每天手动翻既费时间又容易漏；全自动转发又会混进不想要的内容，比如纯色空白图、被切成几段的长图、同一作品在不同平台的重复发布、敏感内容。Hanabi 把抓取、过滤和图片预处理自动化，只把“发不发”这一步留给人。
+
+### 架构
+
+```mermaid
+flowchart LR
+    P[Pixiv] -->|gallery-dl| F
+    X[X List] -->|gallery-dl| F
+    D[抖音作者主页] -->|douyin-downloader 桥接| F
+    F["抓取循环<br/>过滤 · 下载 · 拼图 · 去重"] -->|审批卡片| R["审批循环<br/>Telegram 私聊"]
+    R -->|批准| C[Telegram 频道]
+    R -->|发布并入库| V[("Vitrine 图库<br/>Cloudflare R2 + D1")]
+    F --- DB[("SQLite<br/>hanabi.db")]
+    R --- DB
+    O[图库补偿任务] -->|重试失败的入库| V
+    O --- DB
+```
+
+一个 Rust 进程里用 tokio 跑三个并发任务：
+
+- **抓取循环**：按时间槽从各来源拉元数据，过滤后只下载通过的作品，做完图片预处理再发审批卡片。
+- **审批循环**：长轮询 Telegram 更新，处理审批按钮和 `/run`、`/approve`、`/undo` 等命令。
+- **图库补偿任务**：只消费 SQLite 里的 `gallery_outbox`，按指数退避重试失败的入库，不调用 Telegram。
+
+### 技术栈
+
+| 方面 | 用到的 |
+|---|---|
+| 语言与运行时 | Rust、tokio |
+| Telegram | teloxide |
+| 存储 | SQLite（rusqlite） |
+| 图片处理 | image、rayon（并行计算指纹）、jpegtran（JPEG 无损拼接） |
+| 抓取 | gallery-dl（Pixiv、X）、douyin-downloader（抖音，Python 桥接） |
+| 部署 | Docker Compose（只读根文件系统，在目标机原生构建镜像）、systemd、launchd |
+| CI | GitHub Actions：rustfmt、clippy（警告即失败）、cargo test |
+
+### 设计要点
+
+- **审批幂等**：每条审批记录先用条件更新原子标记为“发布中”，连点按钮或重复回调时只有第一次会上传；发送失败自动恢复为待审，可以再点一次。
+- **发布与入库解耦**：频道已发布但图库入库失败时，作品信息和独立的图片副本写进 `gallery_outbox`，后台从 5 分钟起按指数退避重试（最长间隔 6 小时），不会重发频道消息。
+- **可撤销**：`/undo` 撤回最近一次审批，删掉刚发的频道帖，调用 Vitrine 的 `retract` 接口下线图库记录，再重新生成审批卡片。
+- **图片预处理**：过滤纯色和近黑的空白图；把被切开的长图按边缘像素无损拼回整图；用 16×16 缩略图指纹（[`src/image_dedup.rs`](src/image_dedup.rs)）识别跨来源的重复作品，只保留画质更高的一份。
+- **故障排查与修复**：一次 Telegram 接口故障恢复后，机器人对命令和按钮都没有反应。查明原因是 teloxide-core 0.10 没有把长轮询的超时用到 HTTP 请求上，请求挂在无响应的连接上时，审批循环要等 300 秒的客户端总超时才放弃。v0.16.3 起每次拉取都有 40 秒截止时间（[`src/sink/telegram.rs`](src/sink/telegram.rs) 的 `poll_updates`），并用一个只接受连接、从不回应的 TCP 服务写测试复现。
+- **状态可迁移**：数据库、待审图片、补偿队列和配置放在同一个状态目录，挂到容器内固定路径 `/opt/hanabi`，SQLite 里存的绝对路径换机器后仍然有效；迁移前先做 WAL checkpoint，再整体复制。
+
+### 测试
+
+约 170 个 Rust 测试（`cargo test --all-targets`），另有抖音桥接的 Python 回归测试（只连回环地址，不需要真实 Cookie）。CI 在每次推送和打 tag 时运行。
+
+## 文档目录
+
+[特性](#特性) · [前置依赖](#前置依赖) · [认证](#认证gallery-dlconf) · [配置](#配置configtoml) · [运行](#运行) · [命令](#命令私聊-bot-发送) · [图库](#图库可选--vitrine) · [审批流程](#审批流程) · [部署](#部署) · [实现细节](#实现细节)
 
 ## 特性
 
@@ -336,12 +393,12 @@ docker compose up -d --pull never
 
 `/var/lib/hanabi` 内至少包含 `config.toml`、`gallery-dl.conf`、`hanabi.db`、`pending/` 与 `gallery-outbox/`，目录及文件应只允许运行 UID 读取。迁移时先停旧实例并执行 SQLite WAL checkpoint，再整体复制该目录；目标验证完成前不能启动第二个 Telegram polling 实例。Compose 使用只读根文件系统、空 capabilities、`no-new-privileges` 和有界日志轮转。
 
-## 架构
+## 实现细节
 
 单 Rust 二进制 + 三个并发任务：
 
 - **抓取循环**（`main` loop）：`Source`（Pixiv/X 使用 gallery-dl；抖音作者使用 douyin-downloader JSON 桥）→ `FilterChain` → `TelegramSink`（发审批消息），sqlite 去重（`mark_pushed` 在发审批后执行 = 审过即去重）
-- **审批回调任务**（`run_review_loop`）：短轮询 `get_updates`（避代理长连接超时），处理按钮回调（批准→发频道+删私聊）和 `/` 命令；`pending.state` 通过条件更新原子抢占，保证同一审批只会启动一次上传；`/run` 经 mpsc 通道触发抓取循环立即跑一轮
+- **审批回调任务**（`run_review_loop`）：长轮询 `get_updates`（Telegram 端最多挂起 25 秒，本地每次请求 40 秒截止，超时丢弃连接重拉），处理按钮回调（批准→发频道+删私聊）和 `/` 命令；`pending.state` 通过条件更新原子抢占，保证同一审批只会启动一次上传；`/run` 经 mpsc 通道触发抓取循环立即跑一轮
 - **图库补偿任务**：只消费持久 `gallery_outbox` 并重试 Vitrine；不调用 Telegram，也不读写 `pushed`
 
 两阶段抓取：`probe`（`gallery-dl -j` 拉元数据过滤）→ `download`（只下通过的作品）。设计/计划见 `docs/superpowers/`。

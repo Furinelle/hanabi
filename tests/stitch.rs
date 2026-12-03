@@ -263,6 +263,44 @@ fn strips_no_seam_is_found_between_give_way_to_their_whole_picture() {
 }
 
 #[test]
+fn strips_cut_along_a_dark_line_join_with_the_line_covered() {
+    // Each strip ends in a drawn line over its last column, and a column is lost at a cut. The
+    // picture is soft, so the fine structure does not carry across the line.
+    let whole = image::imageops::blur(&picture(1, 1440, 960), 4.0);
+    let lined = |x, w| {
+        let mut strip = crop(&whole, x, 0, w, 960);
+        for y in 0..960 {
+            strip.put_pixel(w - 1, y, image::Rgb([8; 3]));
+        }
+        strip
+    };
+    let strips = [lined(0, 480), lined(482, 480), lined(963, 477)];
+    let out = stitch_pages(pages(
+        &[strips[2].clone(), strips[0].clone(), strips[1].clone()],
+        ImageFormat::Png,
+    ));
+    assert_eq!(names(&out), ["p01.webp"]);
+    let mut expected = RgbImage::new(479 + 479 + 477, 960);
+    image::imageops::replace(&mut expected, &strips[0], 0, 0);
+    image::imageops::replace(&mut expected, &strips[1], 479, 0);
+    image::imageops::replace(&mut expected, &strips[2], 958, 0);
+    assert_eq!(decode(&out[0]), expected);
+    // Unrelated pages ending in such a line stay apart.
+    let unrelated: Vec<RgbImage> = [2, 3, 4]
+        .map(|seed| {
+            let mut page = image::imageops::blur(&picture(seed, 720, 960), 4.0);
+            for y in 0..960 {
+                page.put_pixel(719, y, image::Rgb([8; 3]));
+            }
+            page
+        })
+        .into();
+    let input = pages(&unrelated, ImageFormat::Png);
+    let before = names(&input).join(",");
+    assert_eq!(names(&stitch_pages(input)).join(","), before);
+}
+
+#[test]
 fn pages_sharing_a_layout_are_not_one_picture() {
     // Different pictures in one letterbox frame line up at every edge.
     let framed: Vec<RgbImage> = [5, 6]

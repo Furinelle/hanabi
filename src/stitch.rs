@@ -11,8 +11,9 @@
 //! whichever copy has more pixels, then more bytes as posted (a join weighs what its strips did,
 //! since a lossless re-encode is no better than they are). Strips no seam is found between
 //! (cut a column or two apart, or too soft) give way to a page that is the whole picture they
-//! all lie in, unless they hold more detail than it. Every other page stays, and anything
-//! unexpected leaves the pages as they were.
+//! all lie in, unless they hold more detail than it. A dark line drawn along the cut may hide
+//! a column or two, so past one the shading need only continue, and the next strip covers the
+//! line. Every other page stays, and anything unexpected leaves the pages as they were.
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -38,6 +39,9 @@ const OVERLAP_CORR: f64 = 0.95;
 const OVERLAP_DIFF: f64 = 4.0;
 const SAME_ASPECT: f64 = 0.03;
 const SAME_PICTURE: f64 = 6.0;
+/// Past a dark line along the cut the shading of the columns either side correlates at least
+/// this well (true cuts about 0.95, other orders of the same strips below 0).
+const DIVIDER_SEAM: f64 = 0.9;
 const WEBP_MAX: u32 = 16383;
 /// Strips scaled one by one can round their shared side a pixel apart; the extra row or
 /// column is trimmed before the join.
@@ -517,14 +521,22 @@ fn highpass(x: &[f64]) -> Vec<f64> {
 /// Correlation of the fine structure along two columns; None when either is too flat to judge.
 fn corr(x: &[f64], y: &[f64]) -> Option<f64> {
     let (a, b) = (highpass(x), highpass(y));
-    let (sa, sb) = (std_dev(&a), std_dev(&b));
-    if sa.min(sb) < MIN_DETAIL {
+    if std_dev(&a).min(std_dev(&b)) < MIN_DETAIL {
         return None;
     }
-    let (ma, mb) = (mean(&a), mean(&b));
+    pearson(&a, &b)
+}
+
+/// Correlation of two columns as they are; None when either is flat.
+fn pearson(a: &[f64], b: &[f64]) -> Option<f64> {
+    let (sa, sb) = (std_dev(a), std_dev(b));
+    if sa == 0.0 || sb == 0.0 {
+        return None;
+    }
+    let (ma, mb) = (mean(a), mean(b));
     let cov = a
         .iter()
-        .zip(&b)
+        .zip(b)
         .map(|(p, q)| (p - ma) * (q - mb))
         .sum::<f64>()
         / a.len() as f64;
@@ -590,13 +602,44 @@ fn seam(a: &Gray, b: &Gray) -> Option<(f64, usize)> {
     (across >= need).then_some((across, 0))
 }
 
+/// How `b` continues `a` past a dark line drawn along `a`'s last column: Some((score, 1)), `b`
+/// covering the line. The line may hide a column or two, so the fine structure need not carry
+/// across, but the shading must, with no jump and more clearly than at the far edges.
+fn divider_seam(a: &Gray, b: &Gray) -> Option<(f64, usize)> {
+    if a.h.abs_diff(b.h) > SIDE_SLACK as usize || a.w < 4 || b.w < 2 {
+        return None;
+    }
+    let h = a.h.min(b.h);
+    // A line: no detail of its own, standing out from the picture beside it.
+    let inner = column_diff(a, a.w - 3, a, a.w - 2, 1);
+    if std_dev(&highpass(&a.col(a.w - 1, h))) >= MIN_DETAIL
+        || column_diff(a, a.w - 2, a, a.w - 1, 1) <= MAX_JUMP + JUMP_RATIO * inner
+    {
+        return None;
+    }
+    let (last, first) = (a.col(a.w - 2, h), b.col(0, h));
+    let step = (inner + column_diff(b, 0, b, 1, 1)) / 2.0;
+    if column_diff(a, a.w - 2, b, 0, 1) > MAX_JUMP + JUMP_RATIO * step {
+        return None;
+    }
+    let across = pearson(&last, &first)?;
+    let layout = [
+        pearson(&a.col(0, h), &first),
+        pearson(&last, &b.col(b.w - 1, h)),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(0.0, f64::max);
+    (across >= DIVIDER_SEAM.max(layout + LAYOUT_MARGIN)).then_some((across, 1))
+}
+
 /// Ordered chains of pages that continue each other, with the columns each next one repeats.
 fn chains(grays: &[Gray]) -> Vec<(Vec<usize>, Vec<usize>)> {
     let mut edges = Vec::new();
     for (i, a) in grays.iter().enumerate() {
         for (j, b) in grays.iter().enumerate() {
             if i != j {
-                if let Some((score, k)) = seam(a, b) {
+                if let Some((score, k)) = seam(a, b).or_else(|| divider_seam(a, b)) {
                     edges.push((score, i, j, k));
                 }
             }

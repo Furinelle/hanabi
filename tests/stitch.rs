@@ -345,6 +345,41 @@ fn posted_strips_cut_columns_apart_join_in_order() {
 }
 
 #[test]
+fn posted_strips_cut_along_a_dark_line_join_in_order() {
+    // Each strip ends in a drawn line that JPEG ringing has given some of the detail beside it,
+    // and a column is lost under every line, so no seam shows; the column before each line
+    // still meets the next strip, which covers the line. The picture brightens to the right, so
+    // edges far apart in it differ.
+    let mut whole = image::imageops::blur(&picture(1, 1440, 960), 1.0);
+    for (x, _, p) in whole.enumerate_pixels_mut() {
+        *p = image::Rgb(p.0.map(|c| c.saturating_add((x / 16) as u8)));
+    }
+    let lined = |x, w| {
+        let mut strip = crop(&whole, x, 0, w, 960);
+        for y in 0..960 {
+            let beside = strip.get_pixel(w - 2, y).0;
+            strip.put_pixel(w - 1, y, image::Rgb(beside.map(|c| 8 + c / 3)));
+        }
+        strip
+    };
+    let strips = [lined(0, 480), lined(481, 480), lined(962, 478)];
+    let out = stitch_pages(pages(&strips, ImageFormat::Png));
+    assert_eq!(names(&out), ["p00.webp"]);
+    let mut expected = RgbImage::new(479 + 479 + 478, 960);
+    for (strip, x) in strips.iter().zip([0, 479, 958]) {
+        image::imageops::replace(&mut expected, strip, x, 0);
+    }
+    assert_eq!(decode(&out[0]), expected);
+    // Out of order they stay apart.
+    let input = pages(
+        &[strips[1].clone(), strips[0].clone(), strips[2].clone()],
+        ImageFormat::Png,
+    );
+    let before = names(&input).join(",");
+    assert_eq!(names(&stitch_pages(input)).join(","), before);
+}
+
+#[test]
 fn pages_sharing_a_layout_are_not_one_picture() {
     // Different pictures in one letterbox frame line up at every edge.
     let framed: Vec<RgbImage> = [5, 6]

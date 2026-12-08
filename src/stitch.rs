@@ -14,8 +14,8 @@
 //! all lie in, unless they hold more detail than it. A dark line drawn along the cut may hide
 //! a column or two, so past one the shading need only continue, and the next strip covers the
 //! line. A post of three or more strips cut a few columns apart joins in the order posted when
-//! each strip's edge meets the next one's far better than any other page's. Every other page
-//! stays, and anything unexpected leaves the pages as they were.
+//! each strip's edge (before any such line) meets the next one's far better than any other
+//! page's. Every other page stays, and anything unexpected leaves the pages as they were.
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -30,8 +30,10 @@ use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
 /// (file name, content type, bytes), as the gallery client uploads them.
 pub type Page = (String, &'static str, Vec<u8>);
 
-const MIN_SEAM: f64 = 0.5;
-const SEAM_RATIO: f64 = 0.75;
+// Pages joined are all of one post, so the thresholds sit below the calibrated ones
+// (0.5, 0.75, 0.9, 1.5); the far-edge, jump and plain-margin checks stay as they were.
+const MIN_SEAM: f64 = 0.4;
+const SEAM_RATIO: f64 = 0.65;
 const MIN_DETAIL: f64 = 2.0;
 const LAYOUT_MARGIN: f64 = 0.3;
 const MAX_JUMP: f64 = 10.0;
@@ -42,8 +44,12 @@ const OVERLAP_DIFF: f64 = 4.0;
 const SAME_ASPECT: f64 = 0.03;
 const SAME_PICTURE: f64 = 6.0;
 /// Past a dark line along the cut the shading of the columns either side correlates at least
-/// this well (true cuts about 0.95, other orders of the same strips below 0).
-const DIVIDER_SEAM: f64 = 0.9;
+/// this well (true cuts 0.89 to 0.95, other orders of the same strips below 0).
+const DIVIDER_SEAM: f64 = 0.8;
+/// JPEG ringing carries some of the picture's detail into a line drawn beside it, so a line need
+/// only have at most this share of the fine detail of the column next to it (seen: 0.26; a
+/// column of the picture has about as much as its neighbour).
+const LINE_DETAIL: f64 = 0.5;
 const WEBP_MAX: u32 = 16383;
 /// Strips scaled one by one can round their shared side a pixel apart; the extra row or
 /// column is trimmed before the join.
@@ -63,9 +69,9 @@ const PART_SPAN: f64 = 0.9;
 /// the picture lacks, so it is no lesser copy.
 const PART_SCALE: f64 = 1.05;
 /// Across a cut no seam shows, posted strips must meet this many times better than either edge
-/// meets any other page (true cuts about twice), and by at least `MAX_JUMP` grey levels, so
+/// meets any other page (true cuts twice or more), and by at least `MAX_JUMP` grey levels, so
 /// pages with plain margins, which meet any page alike, never qualify.
-const POSTED_RATIO: f64 = 1.5;
+const POSTED_RATIO: f64 = 1.25;
 
 /// Telegram rejects photos more elongated than this.
 const MAX_PHOTO_RATIO: u32 = 20;
@@ -627,17 +633,11 @@ fn seam(a: &Gray, b: &Gray) -> Option<(f64, usize)> {
 /// covering the line. The line may hide a column or two, so the fine structure need not carry
 /// across, but the shading must, with no jump and more clearly than at the far edges.
 fn divider_seam(a: &Gray, b: &Gray) -> Option<(f64, usize)> {
-    if a.h.abs_diff(b.h) > SIDE_SLACK as usize || a.w < 4 || b.w < 2 {
+    if a.h.abs_diff(b.h) > SIDE_SLACK as usize || b.w < 2 || !ends_in_line(a) {
         return None;
     }
     let h = a.h.min(b.h);
-    // A line: no detail of its own, standing out from the picture beside it.
     let inner = column_diff(a, a.w - 3, a, a.w - 2, 1);
-    if std_dev(&highpass(&a.col(a.w - 1, h))) >= MIN_DETAIL
-        || column_diff(a, a.w - 2, a, a.w - 1, 1) <= MAX_JUMP + JUMP_RATIO * inner
-    {
-        return None;
-    }
     let (last, first) = (a.col(a.w - 2, h), b.col(0, h));
     let step = (inner + column_diff(b, 0, b, 1, 1)) / 2.0;
     if column_diff(a, a.w - 2, b, 0, 1) > MAX_JUMP + JUMP_RATIO * step {
@@ -654,9 +654,22 @@ fn divider_seam(a: &Gray, b: &Gray) -> Option<(f64, usize)> {
     (across >= DIVIDER_SEAM.max(layout + LAYOUT_MARGIN)).then_some((across, 1))
 }
 
+/// Whether `a`'s last column is a line drawn along the cut: little detail of its own, standing
+/// out from the picture beside it.
+fn ends_in_line(a: &Gray) -> bool {
+    if a.w < 4 {
+        return false;
+    }
+    let detail = |x: usize| std_dev(&highpass(&a.col(x, a.h)));
+    let inner = column_diff(a, a.w - 3, a, a.w - 2, 1);
+    detail(a.w - 1) < MIN_DETAIL.max(LINE_DETAIL * detail(a.w - 2))
+        && column_diff(a, a.w - 2, a, a.w - 1, 1) > MAX_JUMP + JUMP_RATIO * inner
+}
+
 /// The whole post as strips in the order posted, with the columns each next one repeats. Strips
 /// cut a few columns apart show no seam, but each edge still meets the next strip's far better
-/// than any other page's.
+/// than any other page's. A line drawn along a cut is no edge of the picture: the column before
+/// it meets the next strip, which covers the line.
 fn posted_strips(images: &[DynamicImage]) -> Option<(Axis, Vec<usize>)> {
     let n = images.len();
     if n < 3 {
@@ -670,7 +683,11 @@ fn posted_strips(images: &[DynamicImage]) -> Option<(Axis, Vec<usize>)> {
         if hi - lo > SIDE_SLACK as usize {
             return None;
         }
-        let meet = |i: usize, j: usize| column_diff(&grays[i], grays[i].w - 1, &grays[j], 0, 1);
+        let line: Vec<bool> = grays.iter().map(ends_in_line).collect();
+        let meet = |i: usize, j: usize| {
+            let edge = grays[i].w - 1 - usize::from(line[i]);
+            column_diff(&grays[i], edge, &grays[j], 0, 1)
+        };
         let overlaps = (0..n - 1)
             .map(|i| {
                 let (a, b) = (&grays[i], &grays[i + 1]);
@@ -682,7 +699,7 @@ fn posted_strips(images: &[DynamicImage]) -> Option<(Axis, Vec<usize>)> {
                     .filter(|&j| j != i && j != i + 1)
                     .flat_map(|j| [meet(i, j), meet(j, i + 1)])
                     .all(|other| other >= (POSTED_RATIO * cut).max(cut + MAX_JUMP))
-                    .then_some(0)
+                    .then_some(usize::from(line[i]))
             })
             .collect::<Option<Vec<_>>>()?;
         Some((axis, overlaps))

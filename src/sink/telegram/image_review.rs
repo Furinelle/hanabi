@@ -525,7 +525,7 @@ fn retire_session(db: &rusqlite::Connection, session: &Session) -> Result<bool> 
 
 async fn ensure_control(state: &Arc<ReviewState>, control: Control) -> Result<()> {
     let caption = "【待审】历史相似图已转为普通审批，请选择整个作品的处理方式。";
-    let keyboard = review_keyboard(control.token, state.gallery.is_some());
+    let keyboard = review_keyboard(control.token, false, state.gallery.is_some());
     if let Some(id) = control.message_id {
         let result = if control.media {
             tg_retry(|| {

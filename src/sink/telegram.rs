@@ -20,6 +20,7 @@ mod douyin_monitor;
 
 pub use blocked_authors::AuthorRemoval;
 mod image_review;
+mod page_picker;
 mod same_work;
 
 use crate::gallery::{GalleryClient, GalleryIngestError, GalleryPublication, GalleryPublishState};
@@ -186,6 +187,8 @@ pub struct ReviewState {
     // "抓取中"提示 msg_id → 等待作者主页作品数选择的链接任务。
     profile_limits:
         std::sync::Mutex<std::collections::HashMap<i32, tokio::sync::oneshot::Sender<usize>>>,
+    // 审批 token → 「删除部分图片」菜单里已选中的图片消息 id。重启后清空,重选即可。
+    picked_pages: std::sync::Mutex<std::collections::HashMap<i64, HashSet<i32>>>,
     /// 可选图库入库客户端(Vitrine)。None 时不显示「发送并入库」。
     gallery: Option<GalleryClient>,
     /// 图库失败补偿队列。与 gallery 同时启用，副本独立于 pending/评论目录。
@@ -370,6 +373,7 @@ impl TelegramSink {
                 counter: AtomicU64::new((max_token as u64 + 1).max(now_secs() as u64 * 1_000_000)),
                 pending_comments: Mutex::new(std::collections::HashMap::new()),
                 profile_limits: std::sync::Mutex::new(std::collections::HashMap::new()),
+                picked_pages: std::sync::Mutex::new(std::collections::HashMap::new()),
                 gallery,
                 gallery_outbox,
                 author_removal: None,
@@ -572,6 +576,10 @@ impl TelegramSink {
                 }
                 Ok(TwinAction::Review)
             }
+            // 旧帖的图比作品少:审批时删过图(或没发全)。直接换成整套会把删掉的图发出去,改为送审。
+            same_work::TwinStatus::Published {
+                ref publication, ..
+            } if publication.message_ids.len() < prints.len() => Ok(TwinAction::Review),
             // 旧帖等新帖发出后再撤(retire_twin),发送失败不会丢掉已过审的帖子。
             same_work::TwinStatus::Published { .. } => Ok(TwinAction::Replace(twin)),
         }
@@ -671,9 +679,9 @@ impl TelegramSink {
         let prepared = tokio::task::spawn_blocking(move || prepare_all(&files_owned)).await??;
 
         let token = self.state.next_token();
-        let keyboard = review_keyboard(token as i64, self.state.gallery.is_some());
-
         let n = prepared.len();
+        let keyboard = review_keyboard(token as i64, n > 1, self.state.gallery.is_some());
+
         let bot = &self.state.bot;
         let chat = self.state.review_chat.clone();
         let mut review_ids: Vec<MessageId> = Vec::new();
@@ -704,7 +712,7 @@ impl TelegramSink {
             } else {
                 // 与发布侧同一套分批逻辑:sendMediaGroup 硬限 10,超 10 张的作品不分批
                 // 必收 400 → 不入库 → 每轮重下重发的死循环。
-                let first_cap = format!("【待审 · 共 {n} 张】\n{caption}");
+                let first_cap = album_caption(n, &caption);
                 let mode = if oversized {
                     MediaMode::Document
                 } else {
@@ -723,7 +731,7 @@ impl TelegramSink {
                 )
                 .await?;
                 let ctrl = tg_retry(|| {
-                    bot.send_message(chat.clone(), format!("👆 上面 {n} 张,请审批"))
+                    bot.send_message(chat.clone(), control_text(n))
                         .reply_markup(keyboard.clone())
                 })
                 .await?;
@@ -2118,7 +2126,16 @@ async fn drop_pending_card(state: &Arc<ReviewState>, token: i64) -> Result<bool>
     Ok(true)
 }
 
-fn review_keyboard(token: i64, has_gallery: bool) -> InlineKeyboardMarkup {
+fn album_caption(n: usize, caption: &str) -> String {
+    format!("【待审 · 共 {n} 张】\n{caption}")
+}
+
+fn control_text(n: usize) -> String {
+    format!("👆 上面 {n} 张,请审批")
+}
+
+/// `pickable`:多图作品才显示「删除部分图片」。
+fn review_keyboard(token: i64, pickable: bool, has_gallery: bool) -> InlineKeyboardMarkup {
     let mut publish = vec![InlineKeyboardButton::callback(
         "✅ 发送到频道",
         format!("ok:{token}"),
@@ -2129,13 +2146,20 @@ fn review_keyboard(token: i64, has_gallery: bool) -> InlineKeyboardMarkup {
             format!("ok_lib:{token}"),
         ));
     }
-    InlineKeyboardMarkup::new(vec![
+    let mut rows = vec![
         publish,
         vec![
             InlineKeyboardButton::callback("❌ 丢弃", format!("no:{token}")),
             InlineKeyboardButton::callback("🚫 排除作者", format!("block:{token}")),
         ],
-    ])
+    ];
+    if pickable {
+        rows.push(vec![InlineKeyboardButton::callback(
+            "🗑 删除部分图片",
+            format!("pg:open:{token}"),
+        )]);
+    }
+    InlineKeyboardMarkup::new(rows)
 }
 
 #[async_trait]
@@ -3032,7 +3056,7 @@ async fn handle_command(
                 ""
             };
             format!(
-                "命令列表:\n/run — 立即抓取一轮\n/approve — 批准并发布全部剩余待审(仅频道,不入库){archive_help}\n/undo — 撤销最近一次审批动作并恢复审批卡片\n/douyin — 查看和删除抖音作者监控\n/blocked — 查看和解除已排除的作者\n/status — 待审数+运行状态\n/ping — 存活测试\n/help — 本帮助\n\n💡 审批按钮:✅ 发送到频道 / 📦 发送并入库 / ❌ 丢弃 / 🚫 排除作者(丢弃该作者全部待审，之后定时抓取不再送审)\n💡 误点发送、入库或丢弃后立即发 /undo 可撤回上一步并恢复审批卡片\n💡 先逐条点 ❌ 丢弃不想推送的图片，再发 /approve 或 /approve_archive 一键处理其余图片\n💡 直接发 Pixiv/X 作品链接 → 自动抓取并发布到频道(配置图库后同步入库)\n💡 发 Pixiv/X/抖音作者主页 → 先选抓取最新 20 个还是全部(最多 100 个)，再逐个送审\n💡 抖音作者名片还会自动订阅，之后随 Pixiv/X 定时抓取"
+                "命令列表:\n/run — 立即抓取一轮\n/approve — 批准并发布全部剩余待审(仅频道,不入库){archive_help}\n/undo — 撤销最近一次审批动作并恢复审批卡片\n/douyin — 查看和删除抖音作者监控\n/blocked — 查看和解除已排除的作者\n/status — 待审数+运行状态\n/ping — 存活测试\n/help — 本帮助\n\n💡 审批按钮:✅ 发送到频道 / 📦 发送并入库 / ❌ 丢弃 / 🚫 排除作者(丢弃该作者全部待审，之后定时抓取不再送审)\n💡 多图作品可点 🗑 删除部分图片，按编号多选删掉不要的，再选发送或入库(删掉的图不能用 /undo 找回)\n💡 误点发送、入库或丢弃后立即发 /undo 可撤回上一步并恢复审批卡片\n💡 先逐条点 ❌ 丢弃不想推送的图片，再发 /approve 或 /approve_archive 一键处理其余图片\n💡 直接发 Pixiv/X 作品链接 → 自动抓取并发布到频道(配置图库后同步入库)\n💡 发 Pixiv/X/抖音作者主页 → 先选抓取最新 20 个还是全部(最多 100 个)，再逐个送审\n💡 抖音作者名片还会自动订阅，之后随 Pixiv/X 定时抓取"
             )
         }
         _ => return Ok(()),
@@ -3136,6 +3160,9 @@ async fn handle_callback(state: &Arc<ReviewState>, q: CallbackQuery) -> Result<(
         };
         let _ = state.bot.answer_callback_query(q.id).text(answer).await;
         return Ok(());
+    }
+    if data.starts_with("pg:") {
+        return page_picker::callback(state, q).await;
     }
     let card = q.message.as_ref().map(|message| message.id());
     if data.starts_with("image:") || data.starts_with("similar:") {
@@ -3325,20 +3352,22 @@ async fn restore_review_card(state: &ReviewState, card: Option<MessageId>, token
     let Some(card) = card else {
         return;
     };
-    let pending = {
+    let (pending, pickable) = {
         let db = state.db.lock().await;
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending WHERE token=?1 AND state='pending')",
-            [token],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap_or(false)
+        let pending = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending WHERE token=?1 AND state='pending')",
+                [token],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        (pending, page_picker::available(&db, token))
     };
     if pending {
         let _ = state
             .bot
             .edit_message_reply_markup(state.review_chat.clone(), card)
-            .reply_markup(review_keyboard(token, state.gallery.is_some()))
+            .reply_markup(review_keyboard(token, pickable, state.gallery.is_some()))
             .await;
     }
 }
@@ -3476,6 +3505,10 @@ mod tests {
                     || route.to_lowercase().ends_with("answercallbackquery")
                 {
                     serde_json::json!({"ok":true,"result":true})
+                } else if route.to_lowercase().ends_with("sendmediagroup") {
+                    // 两张图的图组。
+                    let message = |id: i32| serde_json::json!({"message_id":id,"date":1,"chat":{"id":-100123,"type":"channel"},"text":"test"});
+                    serde_json::json!({"ok":true,"result":[message(201),message(202)]})
                 } else {
                     serde_json::json!({"ok":true,"result":{"message_id":101,"date":1,"chat":{"id":-100123,"type":"channel"},"text":"test"}})
                 };
@@ -3763,6 +3796,230 @@ mod tests {
         assert!(command_menu(false)
             .iter()
             .any(|cmd| cmd.command == "blocked"));
+    }
+
+    #[tokio::test]
+    async fn picked_pages_are_deleted_and_the_card_returns_to_review() {
+        let (base, stop, calls, server) = review_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = TelegramSink::new(
+            "123:test".into(),
+            "42".into(),
+            "-100123".into(),
+            dir.path().join("test.db").to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        Arc::get_mut(&mut sink.state).unwrap().bot =
+            Bot::new("123:test").set_api_url(reqwest::Url::parse(&base).unwrap());
+        sink.state
+            .db
+            .lock()
+            .await
+            .execute(
+                r#"INSERT INTO pending(token,files,caption,msg_ids,originals,created_at,state,is_r18,item_meta)
+                 VALUES(7,'["a.jpg","b.jpg","c.jpg","d.jpg"]','cap','[11,12,13,14,15]','["a.png","b.png","c.png","d.png"]',1,'pending',0,'{}')"#,
+                [],
+            )
+            .unwrap();
+        let press = |sender: i64, data: &str| {
+            let query = serde_json::from_value::<CallbackQuery>(serde_json::json!({
+                "id": "query", "from": {"id":sender,"is_bot":false,"first_name":"Owner"},
+                "chat_instance":"test", "data":data,
+                "message": {"message_id": 15, "date": 1,
+                    "chat": {"id": 42,"type": "private","first_name": "Owner"}, "text": "card"}
+            }))
+            .unwrap();
+            let state = sink.state();
+            async move { handle_callback(&state, query).await.unwrap() }
+        };
+        let row = |state: Arc<ReviewState>| async move {
+            state
+                .db
+                .lock()
+                .await
+                .query_row(
+                    "SELECT files, originals, msg_ids, state FROM pending WHERE token=7",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        let bodies = |suffix: &str| -> Vec<serde_json::Value> {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(route, _)| route.to_lowercase().ends_with(suffix))
+                .map(|(_, body)| serde_json::from_slice(body).unwrap())
+                .collect()
+        };
+        let untouched = row(sink.state()).await;
+
+        press(42, "pg:open:7").await;
+        let menu = bodies("editmessagetext").pop().unwrap();
+        let rows = &menu["reply_markup"]["inline_keyboard"];
+        assert_eq!(rows[0].as_array().unwrap().len(), 4);
+        assert_eq!(rows[0][3]["text"], "4");
+        assert_eq!(rows[0][3]["callback_data"], "pg:pick:7:14");
+
+        // 没选、全选、别人点、正在发布时都不能删。
+        press(42, "pg:del:7").await;
+        for id in [11, 12, 13, 14] {
+            press(42, &format!("pg:pick:7:{id}")).await;
+        }
+        press(42, "pg:del:7").await;
+        press(1, "pg:del:7").await;
+        assert_eq!(row(sink.state()).await, untouched);
+        // 再点一次取消选择:留下第 2、4 张。
+        press(42, "pg:pick:7:12").await;
+        press(42, "pg:pick:7:14").await;
+        let menu = bodies("editmessagetext").pop().unwrap();
+        let labels: Vec<_> = menu["reply_markup"]["inline_keyboard"][0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|button| button["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(labels, ["❌ 1", "2", "❌ 3", "4"]);
+        let PendingClaim::Claimed(_) = claim_pending(&*sink.state.db.lock().await, 7).unwrap()
+        else {
+            panic!("pending should be claimable")
+        };
+        press(42, "pg:del:7").await;
+        restore_pending(&*sink.state.db.lock().await, 7).unwrap();
+        assert_eq!(row(sink.state()).await, untouched);
+
+        press(42, "pg:del:7").await;
+        assert_eq!(
+            row(sink.state()).await,
+            (
+                r#"["b.jpg","d.jpg"]"#.to_string(),
+                r#"["b.png","d.png"]"#.to_string(),
+                "[12,14,15]".to_string(),
+                "pending".to_string()
+            )
+        );
+        // 后台依次改说明、删消息、恢复审批按钮,等最后一步。
+        let restored = |body: &serde_json::Value| {
+            body["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "ok:7"
+        };
+        for _ in 0..500 {
+            if bodies("editmessagetext").last().is_some_and(restored) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let card = bodies("editmessagetext").pop().unwrap();
+        assert!(restored(&card));
+        assert_eq!(card["message_id"], 15);
+        assert_eq!(card["text"], "👆 上面 2 张,请审批");
+        assert_eq!(
+            card["reply_markup"]["inline_keyboard"][2][0]["callback_data"],
+            "pg:open:7"
+        );
+        // 第 1 张带着说明被删,说明移到剩下的首图。
+        let caption = bodies("editmessagecaption").pop().unwrap();
+        assert_eq!(caption["message_id"], 12);
+        assert_eq!(caption["caption"], "【待审 · 共 2 张】\ncap");
+        let mut deleted: Vec<_> = bodies("deletemessage")
+            .iter()
+            .map(|body| body["message_id"].as_i64().unwrap())
+            .collect();
+        deleted.sort_unstable();
+        assert_eq!(deleted, [11, 13]);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_trimmed_published_work_is_not_replaced_without_review() {
+        let (base, stop, calls, server) = review_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = TelegramSink::new(
+            "123:test".into(),
+            "42".into(),
+            "-100123".into(),
+            dir.path().join("test.db").to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        Arc::get_mut(&mut sink.state).unwrap().bot =
+            Bot::new("123:test").set_api_url(reqwest::Url::parse(&base).unwrap());
+        let item = |id: &str| crate::model::MediaItem {
+            source: crate::model::SourceKind::X,
+            source_id: id.into(),
+            author: crate::model::Author {
+                name: "画师".into(),
+                url: "https://x.com/a".into(),
+            },
+            title: None,
+            url: format!("https://x.com/a/status/{id}"),
+            tags: vec![],
+            bookmark_count: None,
+            is_r18: false,
+            pixiv_type: None,
+            page_count: 2,
+            images: vec![],
+            origin: "test".into(),
+        };
+        let album = |name: &str, side: u32| -> Vec<PathBuf> {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            [80u8, 200]
+                .into_iter()
+                .map(|blue| {
+                    let file = path.join(format!("{blue}.png"));
+                    image::RgbImage::from_fn(side, side, |x, y| {
+                        image::Rgb([(x * 255 / side) as u8, (y * 255 / side) as u8, blue])
+                    })
+                    .save(&file)
+                    .unwrap();
+                    file
+                })
+                .collect()
+        };
+        // 两张图的作品审批时删掉一张,频道帖只有一条消息。
+        let (_, prints) = non_solid_images(&album("old", 64)).await.unwrap();
+        assert_eq!(prints.len(), 2);
+        let publication = GalleryPublication {
+            chat_id: -100123,
+            message_ids: vec![500],
+            publish_state: GalleryPublishState::Full,
+        };
+        same_work::record(
+            &*sink.state.db.lock().await,
+            &item("1"),
+            &prints,
+            Some(&publication),
+            false,
+        )
+        .unwrap();
+
+        sink.deliver(&item("2"), &album("new", 128)).await.unwrap();
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        let pending: i64 = sink
+            .state
+            .db
+            .lock()
+            .await
+            .query_row("SELECT COUNT(*) FROM pending", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending, 1);
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(route, _)| route.to_lowercase().ends_with("deletemessage")));
     }
 
     #[tokio::test]

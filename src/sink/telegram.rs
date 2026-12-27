@@ -61,12 +61,13 @@ pub struct LinkJob {
 }
 
 /// 直发结果:Full=全部批次发出;Partial=部分批次发出后失败(频道帖已存在但缺图,
-/// 重发会重复,调用方须 mark_pushed 并提示人工补图)。
+/// 重发会重复,调用方须 mark_pushed 并提示人工补图);Review=多图,已改发审批卡片。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishOutcome {
     Full,
     Partial,
     Skipped,
+    Review,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,16 +395,13 @@ impl TelegramSink {
         self.state.clone()
     }
 
-    /// 直接发布到频道(跳过审批):用于手动发来的链接,作品即时发布。
+    /// 手动发来的单作品链接:单图直接发布到频道(跳过审批);多图发审批卡片,由用户挑图后
+    /// 决定去向。张数按拼图、滤掉纯色页之后算。用户点名要的作品,两种情况都不做同作品排除。
     ///
     /// 返回 [`PublishResult`]:`Partial` 表示部分批次已进频道后失败——频道帖已存在,
     /// 整条重发会重复,调用方应与完整成功一样 mark_pushed 并提示人工补图
     /// (与 finish_claimed 对部分成功"按已发布收尾"的策略一致)。
-    pub async fn publish_direct(
-        &self,
-        item: &MediaItem,
-        files: &[PathBuf],
-    ) -> Result<PublishResult> {
+    pub async fn deliver_link(&self, item: &MediaItem, files: &[PathBuf]) -> Result<PublishResult> {
         if files.is_empty() {
             anyhow::bail!("无图片可发: {}", item.source_id);
         }
@@ -412,6 +410,13 @@ impl TelegramSink {
             cleanup(files);
             return Ok(PublishResult {
                 outcome: PublishOutcome::Skipped,
+                publication: empty_publication(),
+            });
+        }
+        if kept_files.len() > 1 {
+            self.send_review_card(item, &kept_files, &prints).await?;
+            return Ok(PublishResult {
+                outcome: PublishOutcome::Review,
                 publication: empty_publication(),
             });
         }
@@ -621,8 +626,7 @@ impl TelegramSink {
         }
     }
 
-    /// 发到审批私聊:**全套图**(单图=sendPhoto+按钮;多图=图组+一条带按钮的控制消息)。
-    /// 发送成功后把 pending 持久化到 sqlite;文件保留到审批结束才清理。
+    /// 预处理后送审。
     /// `dedupe=false` 用于 /undo 恢复卡片:用户明确要回这一条,不做同作品排除。
     async fn deliver_for_review(
         &self,
@@ -669,7 +673,18 @@ impl TelegramSink {
                 }
             }
         }
-        let files = kept_files.as_slice();
+        self.send_review_card(item, &kept_files, &prints).await
+    }
+
+    /// 发到审批私聊:**全套图**(单图=sendPhoto+按钮;多图=图组+一条带按钮的控制消息)。
+    /// 发送成功后把 pending 持久化到 sqlite;文件保留到审批结束才清理。
+    /// `files` 须已滤掉纯色页,与 `prints` 逐张对应。
+    async fn send_review_card(
+        &self,
+        item: &MediaItem,
+        files: &[PathBuf],
+        prints: &[same_work::PagePrint],
+    ) -> Result<()> {
         let originals = files.to_vec();
         let effective_item = item.clone();
         let caption = render_caption(&effective_item);
@@ -763,7 +778,7 @@ impl TelegramSink {
                     "INSERT OR REPLACE INTO pending(token, files, caption, msg_ids, originals, created_at, state, is_r18, item_meta) VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8)",
                     rusqlite::params![token as i64, files_json, caption, msg_json, originals_json, now_secs(), effective_item.is_r18, item_meta],
                 )?;
-                same_work::record(&tx, &effective_item, &prints, None, false)?;
+                same_work::record(&tx, &effective_item, prints, None, false)?;
                 tx.commit()?;
                 Ok(())
             }
@@ -2784,7 +2799,7 @@ pub async fn run_review_loop(
 /// /run 触发抓取；/approve 批准全部剩余待审；/approve_archive 批准并入库；
 /// /undo 撤销最近一次审批动作并重新生成审批卡片；
 /// /status /ping /help 即时回复；
-/// 非命令的 Pixiv/X 链接交抓取循环直发频道。
+/// 非命令的 Pixiv/X/抖音链接交链接任务处理(单图直发频道,多图送审)。
 async fn handle_command(
     state: &Arc<ReviewState>,
     msg: &Message,
@@ -2797,8 +2812,8 @@ async fn handle_command(
     }
 
     let text = msg.text().unwrap_or("").trim();
-    // 非命令:识别 Pixiv/X 作品链接 → 交抓取循环直发频道(跳过审批)。
-    // 记下用户链接消息 id 与"抓取中"提示 id,发布成功后一并删除,保持私聊干净。
+    // 非命令:识别 Pixiv/X/抖音作品链接 → 交链接任务处理(单图直发频道,多图送审)。
+    // 记下用户链接消息 id 与"抓取中"提示 id,处理成功后一并删除,保持私聊干净。
     if !text.starts_with('/') {
         for url in extract_supported_urls(text) {
             let notice = state
@@ -3056,7 +3071,7 @@ async fn handle_command(
                 ""
             };
             format!(
-                "命令列表:\n/run — 立即抓取一轮\n/approve — 批准并发布全部剩余待审(仅频道,不入库){archive_help}\n/undo — 撤销最近一次审批动作并恢复审批卡片\n/douyin — 查看和删除抖音作者监控\n/blocked — 查看和解除已排除的作者\n/status — 待审数+运行状态\n/ping — 存活测试\n/help — 本帮助\n\n💡 审批按钮:✅ 发送到频道 / 📦 发送并入库 / ❌ 丢弃 / 🚫 排除作者(丢弃该作者全部待审，之后定时抓取不再送审)\n💡 多图作品可点 🗑 删除部分图片，按编号多选删掉不要的，再选发送或入库(删掉的图不能用 /undo 找回)\n💡 误点发送、入库或丢弃后立即发 /undo 可撤回上一步并恢复审批卡片\n💡 先逐条点 ❌ 丢弃不想推送的图片，再发 /approve 或 /approve_archive 一键处理其余图片\n💡 直接发 Pixiv/X 作品链接 → 自动抓取并发布到频道(配置图库后同步入库)\n💡 发 Pixiv/X/抖音作者主页 → 先选抓取最新 20 个还是全部(最多 100 个)，再逐个送审\n💡 抖音作者名片还会自动订阅，之后随 Pixiv/X 定时抓取"
+                "命令列表:\n/run — 立即抓取一轮\n/approve — 批准并发布全部剩余待审(仅频道,不入库){archive_help}\n/undo — 撤销最近一次审批动作并恢复审批卡片\n/douyin — 查看和删除抖音作者监控\n/blocked — 查看和解除已排除的作者\n/status — 待审数+运行状态\n/ping — 存活测试\n/help — 本帮助\n\n💡 审批按钮:✅ 发送到频道 / 📦 发送并入库 / ❌ 丢弃 / 🚫 排除作者(丢弃该作者全部待审，之后定时抓取不再送审)\n💡 多图作品可点 🗑 删除部分图片，按编号多选删掉不要的，再选发送或入库(删掉的图不能用 /undo 找回)\n💡 误点发送、入库或丢弃后立即发 /undo 可撤回上一步并恢复审批卡片\n💡 先逐条点 ❌ 丢弃不想推送的图片，再发 /approve 或 /approve_archive 一键处理其余图片\n💡 直接发 Pixiv/X/抖音作品链接 → 单图自动发布到频道(配置图库后同步入库)，多图先发审批卡片\n💡 发 Pixiv/X/抖音作者主页 → 先选抓取最新 20 个还是全部(最多 100 个)，再逐个送审\n💡 抖音作者名片还会自动订阅，之后随 Pixiv/X 定时抓取"
             )
         }
         _ => return Ok(()),
@@ -3065,7 +3080,7 @@ async fn handle_command(
     Ok(())
 }
 
-/// 链接粒度:单作品(直发频道) / 多作品(主页/榜单/list,走审批流)。
+/// 链接粒度:单作品(单图直发频道,多图送审) / 多作品(主页/榜单/list,逐个送审)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
     Single,
@@ -4195,7 +4210,7 @@ mod tests {
             sink.deliver(&item(id), &[copy(id)]).await.unwrap();
         }
         assert_eq!(
-            sink.publish_direct(&item("3"), &[copy("3")])
+            sink.deliver_link(&item("3"), &[copy("3")])
                 .await
                 .unwrap()
                 .outcome,
@@ -4220,6 +4235,103 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_linked_post_with_several_images_waits_for_review() {
+        let (base, stop, calls, server) = review_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = TelegramSink::new(
+            "123:fake".into(),
+            "123".into(),
+            "-100123".into(),
+            dir.path().join("hanabi.db").to_str().unwrap(),
+            Some(GalleryClient::new(base.clone(), "fake".into()).unwrap()),
+        )
+        .unwrap();
+        let inner = Arc::get_mut(&mut sink.state).unwrap();
+        inner.bot = inner
+            .bot
+            .clone()
+            .set_api_url(reqwest::Url::parse(&base).unwrap());
+        let item = |id: &str| crate::model::MediaItem {
+            source: crate::model::SourceKind::X,
+            source_id: id.into(),
+            author: crate::model::Author {
+                name: "画师".into(),
+                url: "https://x.com/a".into(),
+            },
+            title: None,
+            url: format!("https://x.com/a/status/{id}"),
+            tags: vec![],
+            bookmark_count: None,
+            is_r18: false,
+            pixiv_type: None,
+            page_count: 2,
+            images: vec![],
+            origin: "manual".into(),
+        };
+        // 尺寸不同,不会被当成切片拼接;`blank` 时第二张是纯白页。
+        let post = |id: &str, blank: bool| {
+            let path = dir.path().join(id);
+            std::fs::create_dir_all(&path).unwrap();
+            let files = [path.join("0.png"), path.join("1.png")];
+            image::RgbImage::from_fn(32, 32, |x, y| {
+                image::Rgb([(x * 7) as u8, (y * 7) as u8, 80])
+            })
+            .save(&files[0])
+            .unwrap();
+            image::RgbImage::from_fn(48, 40, |x, y| {
+                if blank {
+                    image::Rgb([255, 255, 255])
+                } else {
+                    image::Rgb([200, (x * 5) as u8, (y * 6) as u8])
+                }
+            })
+            .save(&files[1])
+            .unwrap();
+            files
+        };
+
+        // "2" 与 "1" 完全相同:定时抓取会跳过,但链接是用户点名要的,仍要出卡片。
+        for id in ["1", "2"] {
+            let result = sink.deliver_link(&item(id), &post(id, false)).await;
+            assert_eq!(result.unwrap().outcome, PublishOutcome::Review);
+        }
+        let count = |suffix: &str| {
+            let calls = calls.lock().unwrap();
+            calls
+                .iter()
+                .filter(|(route, _)| route.to_lowercase().ends_with(suffix))
+                .count()
+        };
+        assert_eq!(count("/api/ingest/prepare"), 0);
+        assert_eq!((count("sendmediagroup"), count("sendmessage")), (2, 2));
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, body)| String::from_utf8_lossy(body).contains("-100123")),
+            "审批前不能发到频道"
+        );
+
+        // 滤掉空白页后只剩一张,没有可挑的,照旧直发频道。
+        let result = sink.deliver_link(&item("3"), &post("3", true)).await;
+        assert_eq!(result.unwrap().outcome, PublishOutcome::Full);
+        assert_eq!(count("/api/ingest/prepare"), 1);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        let db = sink.state.db.lock().await;
+        let pending: Vec<(String, i64)> = db
+            .prepare("SELECT json_extract(item_meta, '$.source_id'), json_array_length(files) FROM pending WHERE state='pending' ORDER BY token")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(pending, [("1".to_string(), 2), ("2".to_string(), 2)]);
     }
 
     #[tokio::test]

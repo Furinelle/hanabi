@@ -150,7 +150,7 @@ async fn main() -> Result<()> {
     );
     // 手动触发通道:/run 命令经此通知抓取循环立即跑一轮。
     let (trigger_tx, mut trigger_rx) = tokio::sync::mpsc::channel::<()>(8);
-    // 手动链接通道:发来的 Pixiv/X 作品链接(含消息 id)经此交抓取循环直发频道。
+    // 手动链接通道:发来的 Pixiv/X 作品链接(含消息 id)经此交链接任务处理。
     let (link_tx, mut link_rx) = tokio::sync::mpsc::channel::<hanabi::sink::telegram::LinkJob>(16);
     // 启动审批回调 + 命令/链接轮询任务(与抓取循环并发运行)。
     tokio::spawn(hanabi::sink::telegram::run_review_loop(
@@ -233,7 +233,7 @@ async fn main() -> Result<()> {
             let inflight: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
                 Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
             while let Some(job) = link_rx.recv().await {
-                tracing::info!(url = %job.url, "收到手动链接,直发频道");
+                tracing::info!(url = %job.url, "收到手动链接");
                 // 移入独立 task:慢链接(probe+下载+上传)不阻塞后面的链接。
                 let gdl = gdl.clone();
                 let sink = sink.clone();
@@ -389,8 +389,8 @@ fn build_sources(
     Ok(sources)
 }
 
-/// 处理手动发来的作品链接:probe + 解析 + 下载,直接发布到频道(跳过审批)。
-/// 发布前查去重,已发过的跳过,避免重复进频道。
+/// 处理手动发来的作品链接:probe + 解析 + 下载,单图直接发布到频道,多图进审批私聊。
+/// 处理前查去重,已发过或送审过的跳过,避免重复进频道。
 async fn handle_link(
     job: hanabi::sink::telegram::LinkJob,
     gdl: &Arc<GalleryDl>,
@@ -398,7 +398,7 @@ async fn handle_link(
     douyin_runtime: &hanabi::config::DouyinCfg,
     sink: &TelegramSink,
 ) -> Result<()> {
-    // 抖音:gallery-dl 不支持,走独立的 reqwest 解析路径(直发频道,同单作品)。
+    // 抖音:gallery-dl 不支持,走独立的 reqwest 解析路径(去向同单作品)。
     if hanabi::source::douyin::is_douyin_url(&job.url) {
         return handle_douyin(job, douyin_runtime, sink).await;
     }
@@ -489,7 +489,7 @@ async fn handle_link(
         return Ok(());
     }
 
-    // 单作品链接: 直发频道(跳过审批,手动=已选定)。
+    // 单作品链接: 单图直发频道(手动=已选定);多图送审,由用户挑图。
     let mut partial = 0usize;
     let mut failed = 0usize;
     for item in &items {
@@ -503,7 +503,7 @@ async fn handle_link(
             failed += 1;
             continue;
         }
-        let outcome = sink.publish_direct(item, &files).await?;
+        let outcome = sink.deliver_link(item, &files).await?;
         // Partial 也入库:频道帖已存在,重发整条会重复,与 finish_claimed 收尾一致。
         if let Err(e) = store.mark_pushed(item) {
             tracing::warn!(id = %item.source_id, error = %e, "标记已推送失败,重发链接会重复发布");
@@ -662,7 +662,7 @@ async fn handle_douyin_user(
     Ok(())
 }
 
-/// 处理抖音链接：单个图文直发频道；作者主页批量抓取后进入审批。
+/// 处理抖音链接：单个图文单图直发频道、多图进入审批；作者主页批量抓取后进入审批。
 async fn handle_douyin(
     job: hanabi::sink::telegram::LinkJob,
     runtime: &hanabi::config::DouyinCfg,
@@ -829,7 +829,7 @@ async fn handle_douyin(
                     tracing::warn!(id = %item.source_id, "抖音作品没有可发布图片");
                     notice = Some("⚠️ 抖音作品没有可发布图片,未发布".to_string());
                 } else {
-                    let outcome = sink.publish_direct(&item, &files).await?;
+                    let outcome = sink.deliver_link(&item, &files).await?;
                     if let Err(e) = store.mark_pushed(&item) {
                         tracing::warn!(id = %item.source_id, error = %e, "标记已推送失败");
                     }
